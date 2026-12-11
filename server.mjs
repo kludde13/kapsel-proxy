@@ -2,11 +2,20 @@
 import http from 'node:http';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import zlib from 'node:zlib';
 
 const PORT = Number(process.env.PORT) || 10000;
 const MAX_BYTES = 2 * 1024 * 1024;
-const TIMEOUT_MS = 10000;
+const TIMEOUT_MS = 15000;
 const MAX_REDIRECTS = 4;
+const safeDnsCache = new Map();
+
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled rejection:', err);
+});
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
 
 const ALLOWED_IMAGES = new Set([
   'image/png',
@@ -54,11 +63,17 @@ async function assertSafeUrl(raw) {
     if (isBlockedIp(h)) throw new Error('Privat IP blockerad.');
     return u.toString();
   }
+  const exp = safeDnsCache.get(h);
+  if (exp && exp > Date.now()) {
+    return u.toString();
+  }
   const recs = await dns.lookup(h, { all: true });
   if (!recs.length) throw new Error('Kunde inte slå upp domänen.');
   for (const r of recs) {
     if (isBlockedIp(r.address)) throw new Error('Domänen pekar mot blockerad IP.');
   }
+  if (safeDnsCache.size > 500) safeDnsCache.clear();
+  safeDnsCache.set(h, Date.now() + 60000);
   return u.toString();
 }
 
@@ -156,19 +171,20 @@ function resolveProxyUrl(raw, baseUrl) {
 function rewriteCss(css, baseUrl) {
   return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, _q, rawUrl) => {
     const abs = resolveProxyUrl(rawUrl, baseUrl);
-    return abs ? 'url("/api/proxy?url=' + encodeURIComponent(abs) + '")' : full;
+    return abs ? 'url("' + abs + '")' : full;
   });
 }
 
 function buildShimScript(finalUrl) {
   const tp = new URL(finalUrl);
   const tPath = tp.pathname + tp.search + tp.hash;
-  return '<script data-kapsel-shim="1">(function(){' +
+  return '<meta name="referrer" content="no-referrer"><script data-kapsel-shim="1">(function(){' +
     'var TU=' + JSON.stringify(finalUrl) + ';' +
     'var TO=' + JSON.stringify(tp.origin) + ';' +
     'var TP=' + JSON.stringify(tPath) + ';' +
     'var PP="/api/proxy?url=";' +
     'try{if(location.pathname.indexOf("/api/proxy")===0)history.replaceState(null,"",TP||"/");}catch(e){}' +
+    'function isTel(u){return /(?:generate_204|\/log_event|\/ptracking|\/api\/stats\/|doubleclick\.net|google-analytics\.com|googlesyndication\.com)/i.test(u);}' +
     'function toAbs(raw){' +
       'if(!raw||typeof raw!=="string")return null;' +
       'var s=raw.trim();if(!s||s[0]==="#"||/^(?:javascript|mailto|tel|data|blob|about):/i.test(s))return null;' +
@@ -176,7 +192,7 @@ function buildShimScript(finalUrl) {
       'try{var u=new URL(s,TU);if(u.origin===location.origin&&u.pathname.indexOf("/api/proxy")!==0)return new URL(u.pathname+u.search+u.hash,TO).toString();return(u.protocol==="http:"||u.protocol==="https:")?u.toString():null;}catch(e){return null;}' +
     '}' +
     'function wrap(r){var a=toAbs(r);return a?(PP+encodeURIComponent(a)):r;}' +
-    'var of=window.fetch;if(of){window.fetch=function(inp,init){try{if(typeof inp==="string")inp=wrap(inp);else if(inp&&typeof inp.url==="string"){var w=wrap(inp.url);if(w!==inp.url)inp=new Request(w,inp);}}catch(e){}return of.call(this,inp,init);};}' +
+    'var of=window.fetch;if(of){window.fetch=function(inp,init){try{var ru=typeof inp==="string"?inp:(inp&&inp.url)||"";var ab=toAbs(ru);if(ab&&isTel(ab))return Promise.resolve(new Response("",{status:204}));if(typeof inp==="string")inp=wrap(inp);else if(inp&&typeof inp.url==="string"){var w=wrap(inp.url);if(w!==inp.url)inp=new Request(w,inp);}}catch(e){}return of.call(this,inp,init);};}' +
     'var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(typeof u==="string")arguments[1]=wrap(u);}catch(e){}return oo.apply(this,arguments);};' +
     'document.addEventListener("click",function(ev){var a=ev.target&&ev.target.closest?ev.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(!h||h[0]==="#")return;if(h.indexOf(PP)===0){try{var ru=new URL(h,location.origin).searchParams.get("url");if(ru)parent.postMessage({type:"kapsel-navigate",url:ru},"*");}catch(e){}return;}var ab=toAbs(h);if(ab){ev.preventDefault();try{parent.postMessage({type:"kapsel-navigate",url:ab},"*");}catch(e){}location.href=PP+encodeURIComponent(ab);}},true);' +
     'document.addEventListener("submit",function(ev){var f=ev.target;if(!f||f.tagName!=="FORM")return;if((f.getAttribute("method")||"GET").toUpperCase()!=="GET")return;var ra=f.getAttribute("action")||TU;if(ra.indexOf(PP)===0){try{ra=new URL(ra,location.origin).searchParams.get("url")||TU;}catch(e){}}var aa=toAbs(ra)||TU;try{var tg=new URL(aa);new FormData(f).forEach(function(v,k){if(typeof v==="string")tg.searchParams.set(k,v);});ev.preventDefault();var nu=tg.toString();try{parent.postMessage({type:"kapsel-navigate",url:nu},"*");}catch(e){}location.href=PP+encodeURIComponent(nu);}catch(e){}},true);' +
@@ -184,7 +200,6 @@ function buildShimScript(finalUrl) {
 }
 
 function rewriteHtml(html, finalUrl) {
-  const origin = new URL(finalUrl).origin;
   let out = html
     .replace(/<base\b[^>]*>/gi, '')
     .replace(/<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '')
@@ -194,27 +209,35 @@ function rewriteHtml(html, finalUrl) {
     return '<style' + attrs + '>' + rewriteCss(css, finalUrl) + '</style>';
   });
 
-  out = out.replace(/\b(href|src|action|poster|data-src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, attr, dq, sq) => {
-    const abs = resolveProxyUrl(dq !== undefined ? dq : (sq || ''), finalUrl);
-    if (!abs) return full;
-    if (attr.toLowerCase() === 'src' && new URL(abs).origin !== origin && /\.(?:m?js)(?:\?|$)/i.test(abs)) {
-      return attr + '="' + abs + '"';
+  out = out.replace(/<([a-z0-9]+)\b([^>]*)>/gi, (full, tagName, attrs) => {
+    const tag = tagName.toLowerCase();
+    if (!attrs || !/(?:href|src|action|poster|srcset|data-src)\s*=/i.test(attrs)) {
+      return full;
     }
-    return attr + '="/api/proxy?url=' + encodeURIComponent(abs) + '"';
-  });
-
-  out = out.replace(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (_m, dq, sq) => {
-    const raw = dq !== undefined ? dq : (sq || '');
-    const rewritten = raw.split(',').map((part) => {
-      const tr = part.trim();
-      if (!tr) return '';
-      const sp = tr.search(/\s/);
-      const uPart = sp === -1 ? tr : tr.slice(0, sp);
-      const desc = sp === -1 ? '' : tr.slice(sp);
-      const abs = resolveProxyUrl(uPart, finalUrl);
-      return abs ? ('/api/proxy?url=' + encodeURIComponent(abs) + desc) : tr;
-    }).filter(Boolean).join(', ');
-    return 'srcset="' + rewritten + '"';
+    const proxyDocTag = tag === 'a' || tag === 'form' || tag === 'iframe' || tag === 'area';
+    let upd = attrs.replace(/\b(href|src|action|poster|data-src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (af, attr, dq, sq) => {
+      const abs = resolveProxyUrl(dq !== undefined ? dq : (sq || ''), finalUrl);
+      if (!abs) return af;
+      const la = attr.toLowerCase();
+      if (proxyDocTag && (la === 'href' || la === 'action' || la === 'src')) {
+        return attr + '="/api/proxy?url=' + encodeURIComponent(abs) + '"';
+      }
+      return attr + '="' + abs + '"';
+    });
+    upd = upd.replace(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (_m, dq, sq) => {
+      const raw = dq !== undefined ? dq : (sq || '');
+      const rewritten = raw.split(',').map((part) => {
+        const tr = part.trim();
+        if (!tr) return '';
+        const sp = tr.search(/\s/);
+        const uPart = sp === -1 ? tr : tr.slice(0, sp);
+        const desc = sp === -1 ? '' : tr.slice(sp);
+        const abs = resolveProxyUrl(uPart, finalUrl);
+        return abs ? (abs + desc) : tr;
+      }).filter(Boolean).join(', ');
+      return 'srcset="' + rewritten + '"';
+    });
+    return '<' + tagName + upd + '>';
   });
 
   const shim = buildShimScript(finalUrl);
@@ -290,7 +313,7 @@ async function safeProxyFetch(rawUrl, method, reqBody, headers) {
   return { resp, finalUrl: current, buf: Buffer.concat(chunks) };
 }
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Client-Id, X-Requested-With');
@@ -335,11 +358,18 @@ http.createServer(async (req, res) => {
         outBuf = Buffer.from(rewriteCss(buf.toString('utf8'), finalUrl), 'utf8');
         outCt = 'text/css; charset=utf-8';
       }
-      res.writeHead(resp.status, {
+      const resHeaders = {
         'Content-Type': outCt,
         'X-Kapsel-Proxy': '2',
         'X-Kapsel-Final-Url': finalUrl,
-      });
+      };
+      const ae = String(req.headers['accept-encoding'] || '');
+      if (ae.includes('gzip') && outBuf.length > 2048 && (lowerCt.includes('text/') || lowerCt.includes('json') || lowerCt.includes('xml'))) {
+        outBuf = zlib.gzipSync(outBuf);
+        resHeaders['Content-Encoding'] = 'gzip';
+        resHeaders['Vary'] = 'Accept-Encoding';
+      }
+      res.writeHead(resp.status, resHeaders);
       res.end(outBuf);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Kunde inte öppna sidan.';
@@ -463,6 +493,10 @@ http.createServer(async (req, res) => {
 
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Kapsel Render Proxy v2 är aktiv (Full webbvy + Läsläge). Klistra in denna URL i Kapsel-ChromeOS.html.');
-}).listen(PORT, '0.0.0.0', () => {
+});
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+server.requestTimeout = 30000;
+server.listen(PORT, '0.0.0.0', () => {
   console.log('Kapsel Render Proxy lyssnar på port ' + PORT);
 });
