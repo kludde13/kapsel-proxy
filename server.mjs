@@ -145,9 +145,156 @@ function unwrapLink(rawHref, baseUrl) {
   }
 }
 
+const MAX_PROXY_BYTES = 8 * 1024 * 1024;
+
+function resolveProxyUrl(raw, baseUrl) {
+  const t = (raw || '').trim();
+  if (!t || t[0] === '#' || /^(?:javascript|mailto|tel|sms|data|blob|about):/i.test(t)) return null;
+  return unwrapLink(decodeEntities(t), baseUrl);
+}
+
+function rewriteCss(css, baseUrl) {
+  return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, _q, rawUrl) => {
+    const abs = resolveProxyUrl(rawUrl, baseUrl);
+    return abs ? 'url("/api/proxy?url=' + encodeURIComponent(abs) + '")' : full;
+  });
+}
+
+function buildShimScript(finalUrl) {
+  const tp = new URL(finalUrl);
+  const tPath = tp.pathname + tp.search + tp.hash;
+  return '<script data-kapsel-shim="1">(function(){' +
+    'var TU=' + JSON.stringify(finalUrl) + ';' +
+    'var TO=' + JSON.stringify(tp.origin) + ';' +
+    'var TP=' + JSON.stringify(tPath) + ';' +
+    'var PP="/api/proxy?url=";' +
+    'try{if(location.pathname.indexOf("/api/proxy")===0)history.replaceState(null,"",TP||"/");}catch(e){}' +
+    'function toAbs(raw){' +
+      'if(!raw||typeof raw!=="string")return null;' +
+      'var s=raw.trim();if(!s||s[0]==="#"||/^(?:javascript|mailto|tel|data|blob|about):/i.test(s))return null;' +
+      'if(s.indexOf(PP)===0||s.indexOf("/api/proxy?url=")>=0)return null;' +
+      'try{var u=new URL(s,TU);if(u.origin===location.origin&&u.pathname.indexOf("/api/proxy")!==0)return new URL(u.pathname+u.search+u.hash,TO).toString();return(u.protocol==="http:"||u.protocol==="https:")?u.toString():null;}catch(e){return null;}' +
+    '}' +
+    'function wrap(r){var a=toAbs(r);return a?(PP+encodeURIComponent(a)):r;}' +
+    'var of=window.fetch;if(of){window.fetch=function(inp,init){try{if(typeof inp==="string")inp=wrap(inp);else if(inp&&typeof inp.url==="string"){var w=wrap(inp.url);if(w!==inp.url)inp=new Request(w,inp);}}catch(e){}return of.call(this,inp,init);};}' +
+    'var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(typeof u==="string")arguments[1]=wrap(u);}catch(e){}return oo.apply(this,arguments);};' +
+    'document.addEventListener("click",function(ev){var a=ev.target&&ev.target.closest?ev.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(!h||h[0]==="#")return;if(h.indexOf(PP)===0){try{var ru=new URL(h,location.origin).searchParams.get("url");if(ru)parent.postMessage({type:"kapsel-navigate",url:ru},"*");}catch(e){}return;}var ab=toAbs(h);if(ab){ev.preventDefault();try{parent.postMessage({type:"kapsel-navigate",url:ab},"*");}catch(e){}location.href=PP+encodeURIComponent(ab);}},true);' +
+    'document.addEventListener("submit",function(ev){var f=ev.target;if(!f||f.tagName!=="FORM")return;if((f.getAttribute("method")||"GET").toUpperCase()!=="GET")return;var ra=f.getAttribute("action")||TU;if(ra.indexOf(PP)===0){try{ra=new URL(ra,location.origin).searchParams.get("url")||TU;}catch(e){}}var aa=toAbs(ra)||TU;try{var tg=new URL(aa);new FormData(f).forEach(function(v,k){if(typeof v==="string")tg.searchParams.set(k,v);});ev.preventDefault();var nu=tg.toString();try{parent.postMessage({type:"kapsel-navigate",url:nu},"*");}catch(e){}location.href=PP+encodeURIComponent(nu);}catch(e){}},true);' +
+    '})();<\/script>';
+}
+
+function rewriteHtml(html, finalUrl) {
+  const origin = new URL(finalUrl).origin;
+  let out = html
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '')
+    .replace(/\s+(?:integrity|nonce)=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  out = out.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_m, attrs, css) => {
+    return '<style' + attrs + '>' + rewriteCss(css, finalUrl) + '</style>';
+  });
+
+  out = out.replace(/\b(href|src|action|poster|data-src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, attr, dq, sq) => {
+    const abs = resolveProxyUrl(dq !== undefined ? dq : (sq || ''), finalUrl);
+    if (!abs) return full;
+    if (attr.toLowerCase() === 'src' && new URL(abs).origin !== origin && /\.(?:m?js)(?:\?|$)/i.test(abs)) {
+      return attr + '="' + abs + '"';
+    }
+    return attr + '="/api/proxy?url=' + encodeURIComponent(abs) + '"';
+  });
+
+  out = out.replace(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (_m, dq, sq) => {
+    const raw = dq !== undefined ? dq : (sq || '');
+    const rewritten = raw.split(',').map((part) => {
+      const tr = part.trim();
+      if (!tr) return '';
+      const sp = tr.search(/\s/);
+      const uPart = sp === -1 ? tr : tr.slice(0, sp);
+      const desc = sp === -1 ? '' : tr.slice(sp);
+      const abs = resolveProxyUrl(uPart, finalUrl);
+      return abs ? ('/api/proxy?url=' + encodeURIComponent(abs) + desc) : tr;
+    }).filter(Boolean).join(', ');
+    return 'srcset="' + rewritten + '"';
+  });
+
+  const shim = buildShimScript(finalUrl);
+  return /<head\b[^>]*>/i.test(out) ? out.replace(/<head\b([^>]*)>/i, '<head$1>' + shim) : (shim + out);
+}
+
+async function readProxyBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > 1024 * 1024) break;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function safeProxyFetch(rawUrl, method, reqBody, headers) {
+  let current = await assertSafeUrl(rawUrl);
+  let resp = null;
+  const targetOrigin = new URL(current).origin;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const ac = new AbortController();
+    const tm = setTimeout(() => ac.abort(), TIMEOUT_MS);
+    const outHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: headers.accept || 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'sv-SE,sv;q=0.9,en;q=0.8',
+    };
+    if (method === 'POST' && headers.contentType) outHeaders['Content-Type'] = headers.contentType;
+    if (headers.clientId) {
+      outHeaders['Client-Id'] = headers.clientId;
+      outHeaders['Origin'] = targetOrigin;
+      outHeaders['Referer'] = targetOrigin + '/';
+    }
+    try {
+      resp = await fetch(current, {
+        method,
+        redirect: 'manual',
+        signal: ac.signal,
+        headers: outHeaders,
+        body: method === 'POST' && reqBody && reqBody.length > 0 ? reqBody : undefined,
+      });
+    } finally {
+      clearTimeout(tm);
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) break;
+      current = await assertSafeUrl(new URL(loc, current).toString());
+      continue;
+    }
+    break;
+  }
+  if (!resp) throw new Error('Inget svar från webbservern.');
+  const reader = resp.body?.getReader();
+  const chunks = [];
+  let total = 0;
+  if (reader) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_PROXY_BYTES) {
+          await reader.cancel();
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+  }
+  return { resp, finalUrl: current, buf: Buffer.concat(chunks) };
+}
+
 http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Client-Id, X-Requested-With');
+  res.setHeader('Access-Control-Expose-Headers', 'X-Kapsel-Proxy, X-Kapsel-Final-Url');
   res.setHeader('Cache-Control', 'no-store');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -159,7 +306,46 @@ http.createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'kapsel-render-proxy' }));
+    res.end(JSON.stringify({ ok: true, service: 'kapsel-render-proxy', version: 2, capabilities: ['browse', 'media', 'proxy'] }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/proxy') {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      res.writeHead(405);
+      res.end('Method not allowed');
+      return;
+    }
+    const target = reqUrl.searchParams.get('url') || '';
+    try {
+      const reqBody = req.method === 'POST' ? await readProxyBody(req) : undefined;
+      const { resp, finalUrl, buf } = await safeProxyFetch(target, req.method, reqBody, {
+        contentType: req.headers['content-type'],
+        accept: req.headers['accept'],
+        clientId: req.headers['client-id'],
+      });
+      const ct = resp.headers.get('content-type') || 'application/octet-stream';
+      const lowerCt = ct.toLowerCase();
+      let outBuf = buf;
+      let outCt = ct;
+      if (lowerCt.includes('text/html') || lowerCt.includes('application/xhtml+xml')) {
+        outBuf = Buffer.from(rewriteHtml(buf.toString('utf8'), finalUrl), 'utf8');
+        outCt = 'text/html; charset=utf-8';
+      } else if (lowerCt.includes('text/css')) {
+        outBuf = Buffer.from(rewriteCss(buf.toString('utf8'), finalUrl), 'utf8');
+        outCt = 'text/css; charset=utf-8';
+      }
+      res.writeHead(resp.status, {
+        'Content-Type': outCt,
+        'X-Kapsel-Proxy': '2',
+        'X-Kapsel-Final-Url': finalUrl,
+      });
+      res.end(outBuf);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kunde inte öppna sidan.';
+      res.writeHead(422, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html lang="sv"><body style="font-family:sans-serif;padding:32px;background:#0f172a;color:#f8fafc"><h2>Kunde inte öppna sidan</h2><p>' + msg.replace(/</g, '&lt;') + '</p></body></html>');
+    }
     return;
   }
 
@@ -171,6 +357,11 @@ http.createServer(async (req, res) => {
       const buf = await readLimitedBuffer(resp);
       const html = buf.toString('utf8');
       const title = stripTags(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '') || new URL(finalUrl).hostname;
+      const descMatch =
+        html.match(/<meta\b[^>]*(?:name=["']description["']|property=["']og:description["'])[^>]*content=["']([^"']*)["'][^>]*>/i) ||
+        html.match(/<meta\b[^>]*content=["']([^"']*)["'][^>]*(?:name=["']description["']|property=["']og:description["'])[^>]*>/i);
+      const description = descMatch ? decodeEntities(descMatch[1]).trim() : '';
+
       const clean = html
         .replace(/<script[\s\S]*?<\/script>/gi, ' ')
         .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -191,6 +382,9 @@ http.createServer(async (req, res) => {
         else if (tag === 'li') blocks.push({ type: 'list-item', text });
         else if (text.length >= 14) blocks.push({ type: 'paragraph', text });
       }
+      if (blocks.length === 0 && description) {
+        blocks.push({ type: 'paragraph', text: description });
+      }
 
       const links = [];
       const seenLinks = new Set();
@@ -205,6 +399,16 @@ http.createServer(async (req, res) => {
 
       const images = [];
       const seenImgs = new Set();
+      const ogImg =
+        html.match(/<meta\b[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["'][^>]*>/i) ||
+        html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["'][^>]*>/i);
+      if (ogImg) {
+        const ogSrc = unwrapLink(decodeEntities(ogImg[1]).trim(), finalUrl);
+        if (ogSrc) {
+          seenImgs.add(ogSrc);
+          images.push({ src: ogSrc, alt: title });
+        }
+      }
       const ire = /<img\b[^>]*>/gi;
       while ((m = ire.exec(clean)) !== null && images.length < 16) {
         const srcM = m[0].match(/\bsrc=["']([^"']+)["']/i);
@@ -222,7 +426,7 @@ http.createServer(async (req, res) => {
         finalUrl,
         hostname: new URL(finalUrl).hostname,
         title,
-        description: '',
+        description,
         contentType: resp.headers.get('content-type') || 'text/html',
         loadTimeMs: Date.now() - t0,
         byteSize: buf.byteLength,
@@ -258,7 +462,7 @@ http.createServer(async (req, res) => {
   }
 
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Kapsel Render Proxy är aktiv. Klistra in denna URL i Kapsel-ChromeOS.html.');
+  res.end('Kapsel Render Proxy v2 är aktiv (Full webbvy + Läsläge). Klistra in denna URL i Kapsel-ChromeOS.html.');
 }).listen(PORT, '0.0.0.0', () => {
   console.log('Kapsel Render Proxy lyssnar på port ' + PORT);
 });
