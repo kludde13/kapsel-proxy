@@ -1,0 +1,12 @@
+{
+  "name": "kapsel-render-proxy",
+  "version": "1.0.0",
+  "description": "Cookie-fri Kapsel-proxy för Render.com",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

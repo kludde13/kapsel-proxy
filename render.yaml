@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: kapsel-proxy
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.mjs
+    healthCheckPath: /healthz
